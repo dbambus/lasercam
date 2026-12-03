@@ -245,9 +245,52 @@ class FrameBuffer(io.BufferedIOBase):
     def wait_for_frame(self, last_seq=0, timeout=10.0):
         """Returns (seq, jpeg, timestamp) as soon as a frame newer than last_seq is available."""
         with self._cond:
-            if not self._cond.wait_for(lambda: self.seq != last_seq, timeout):
+            if not self._cond.wait_for(lambda: self.seq > last_seq, timeout):
                 return None
             return self.seq, self.frame, self.timestamp
+
+
+class OnDemandEncoder:
+    """Runs the JPEG encoder only while clients want frames, the camera keeps running.
+    It stops after idle_timeout seconds without a client (0 = always encode)."""
+
+    def __init__(self, picam2, encoder, output, frames, idle_timeout):
+        self.picam2, self.encoder, self.output, self.frames = picam2, encoder, output, frames
+        self.idle_timeout = idle_timeout
+        self._lock = threading.Lock()
+        self._users = 0
+        self._last_use = time.monotonic()
+        self.running = False
+        self.start_seq = 0
+        if idle_timeout <= 0:
+            self.acquire()  # never released
+        else:
+            threading.Thread(target=self._stop_when_idle, daemon=True).start()
+
+    def acquire(self):
+        """Starts the encoder if needed, returns the seq before its first frame (no stale frames)."""
+        with self._lock:
+            self._users += 1
+            if not self.running:
+                self.start_seq = self.frames.seq
+                self.picam2.start_encoder(self.encoder, self.output)
+                self.running = True
+                log.info("JPEG encoder started")
+            return self.start_seq
+
+    def release(self):
+        with self._lock:
+            self._users -= 1
+            self._last_use = time.monotonic()
+
+    def _stop_when_idle(self):
+        while True:
+            time.sleep(1)
+            with self._lock:
+                if self.running and self._users == 0 and time.monotonic() - self._last_use > self.idle_timeout:
+                    self.picam2.stop_encoder(self.encoder)
+                    self.running = False
+                    log.info("JPEG encoder stopped (no client for %d s)", self.idle_timeout)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -299,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(f"--{BOUNDARY}\r\n".encode())
         log.info("Stream started for %s", self.client_address[0])
-        seq = 0
+        seq = self.server.encoding.acquire()
         try:
             while True:
                 got = frames.wait_for_frame(seq)
@@ -313,10 +356,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(frame)
                 self.wfile.write(f"\r\n--{BOUNDARY}\r\n".encode())
         finally:
+            self.server.encoding.release()
             log.info("Stream ended for %s", self.client_address[0])
 
     def send_snapshot(self):
-        got = self.server.frames.wait_for_frame(0)
+        try:
+            got = self.server.frames.wait_for_frame(self.server.encoding.acquire())
+        finally:
+            self.server.encoding.release()
         if got is None:
             self.send_error(503, "no frame available")
             return
@@ -429,18 +476,21 @@ def start_camera(args, frames):
     picam2.configure(config)
     active = picam2.camera_configuration()
     log.info("Camera configured: main=%s sensor=%s", active.get("main"), active.get("sensor"))
+    picam2.camera_frames = 0  # counted also while the encoder is stopped, for the watchdog
+    picam2.post_callback = lambda request: setattr(picam2, "camera_frames", picam2.camera_frames + 1)
+    picam2.start()
     encoder = JpegEncoder(q=args.quality, num_threads=args.threads)
-    picam2.start_recording(encoder, FileOutput(frames))
-    return picam2, encoder, cameras[args.camera].get("Model", "camera")
+    encoding = OnDemandEncoder(picam2, encoder, FileOutput(frames), frames, args.idle_timeout)
+    return picam2, encoder, encoding, cameras[args.camera].get("Model", "camera")
 
 
-def watchdog(frames, timeout):
+def watchdog(picam2, timeout):
     """Exits the process if the camera stops delivering frames (systemd restarts it)."""
     last_seq, since = -1, time.monotonic()
     while True:
         time.sleep(1)
-        if frames.seq != last_seq:
-            last_seq, since = frames.seq, time.monotonic()
+        if picam2.camera_frames != last_seq:
+            last_seq, since = picam2.camera_frames, time.monotonic()
         elif time.monotonic() - since > timeout:
             log.error("No frame from the camera for %d s - exiting for restart", timeout)
             os._exit(1)
@@ -469,6 +519,8 @@ def main():
     p.add_argument("--buffers", type=int, default=4)
     p.add_argument("--threads", type=int, default=4, help="threads for JPEG encoding")
     p.add_argument("--watchdog", type=int, default=20, help="seconds without a frame until restart")
+    p.add_argument("--idle-timeout", type=int, default=30,
+                   help="stop encoding JPEGs after this many seconds without a client, 0 = always encode")
     p.add_argument("--state-file", default="/var/lib/lasercam/controls.json",
                    help="settings changed via control.htm are saved here")
     p.add_argument("--no-commands", action="store_true", help="disable ?action=command (control.htm)")
@@ -481,12 +533,13 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
     frames = FrameBuffer()
-    picam2, encoder, model = start_camera(args, frames)
+    picam2, encoder, encoding, model = start_camera(args, frames)
     controls = CameraControls(picam2, encoder, args)
-    threading.Thread(target=watchdog, args=(frames, args.watchdog), daemon=True).start()
+    threading.Thread(target=watchdog, args=(picam2, args.watchdog), daemon=True).start()
 
     server = make_server(args.port)
     server.frames = frames
+    server.encoding = encoding
     server.controls = controls
     server.commands_enabled = not args.no_commands
     server.program_json = {

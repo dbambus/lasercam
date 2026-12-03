@@ -30,6 +30,7 @@ Current Raspberry Pi OS no longer has the legacy camera stack, so `input_raspica
 `lasercam_server.py` replaces mjpg-streamer: it captures with picamera2 (libcamera) and serves the same
 port, URLs and web interface as mjpg-streamer did. With the v2 it ran with the same settings as before
 (3000x2100, quality 99, 5 fps), with the v3 it uses the full sensor (4608x2592, quality 90, 5 fps).
+JPEGs are only encoded while a client wants them, the encoder stops after 30 s without one (`--idle-timeout`).
 
 # Setup
 
